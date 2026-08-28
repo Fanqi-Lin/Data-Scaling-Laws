@@ -44,6 +44,43 @@ class UmiDataset(BaseDataset):
         self.pose_repr = pose_repr
         self.obs_pose_repr = self.pose_repr.get('obs_pose_repr', 'rel')
         self.action_pose_repr = self.pose_repr.get('action_pose_repr', 'rel')
+        deprecated = 'episode_base_relative'
+        if deprecated in {self.obs_pose_repr, self.action_pose_repr}:
+            raise ValueError(
+                'episode_base_relative is deprecated: rebuild the dataset as absolute '
+                'table-frame TCP and use obs_pose_repr=action_pose_repr=relative'
+            )
+        with zarr.ZipStore(dataset_path, mode='r') as coordinate_store:
+            coordinate_root = zarr.group(store=coordinate_store)
+            convention = coordinate_root.attrs.get('coordinate_convention', {})
+        dataset_convention = convention.get('name')
+        if dataset_convention == deprecated:
+            raise ValueError(
+                f'dataset {dataset_path} uses the obsolete {deprecated!r} receipt; '
+                'regenerate it because the former re-zero/axis-map preprocessing '
+                'does not match official UMI coordinates'
+            )
+        if dataset_convention == 'table_tcp_absolute':
+            expected_axes = {'+X': 'forward', '+Y': 'left', '+Z': 'up'}
+            invalid_contract = (
+                convention.get('frame') != 'fixed_table_frame'
+                or convention.get('table_axes') != expected_axes
+                or convention.get('axis_map_applied') is not False
+                or convention.get('episode_rezero_applied') is not False
+            )
+            if invalid_contract:
+                raise ValueError(
+                    f'dataset {dataset_path} has an invalid table-TCP receipt: '
+                    f'{convention}'
+                )
+            if (
+                self.obs_pose_repr != 'relative'
+                or self.action_pose_repr != 'relative'
+            ):
+                raise ValueError(
+                    f'dataset {dataset_path} stores absolute table-frame TCP poses; '
+                    'obs_pose_repr and action_pose_repr must both be relative'
+                )
         
         if cache_dir is None:
             # load into memory store
@@ -357,9 +394,8 @@ class UmiDataset(BaseDataset):
                 
         # generate relative pose with respect to episode start
         for robot_id in range(self.num_robot):
-            # HACK: add noise to episode start pose
-            if (f'robot{other_robot_id}_eef_pos_wrt_start' not in self.shape_meta['obs']) and \
-                (f'robot{other_robot_id}_eef_rot_axis_angle_wrt_start' not in self.shape_meta['obs']):
+            if (f'robot{robot_id}_eef_pos_wrt_start' not in self.shape_meta['obs']) and \
+                (f'robot{robot_id}_eef_rot_axis_angle_wrt_start' not in self.shape_meta['obs']):
                 continue
             
             # convert pose to mat
@@ -369,9 +405,11 @@ class UmiDataset(BaseDataset):
             ], axis=-1))
             
             # get start pose
-            start_pose = obs_dict[f'robot{robot_id}_demo_start_pose'][0]
-            # HACK: add noise to episode start pose
-            start_pose += np.random.normal(scale=[0.05,0.05,0.05,0.05,0.05,0.05],size=start_pose.shape)
+            start_pose = obs_dict[f'robot{robot_id}_demo_start_pose'][0].copy()
+            start_pose += np.random.normal(
+                scale=[0.05,0.05,0.05,0.05,0.05,0.05],
+                size=start_pose.shape,
+            )
             start_pose_mat = pose_to_mat(start_pose)
             rel_obs_pose_mat = convert_pose_mat_rep(
                 pose_mat,
@@ -409,7 +447,7 @@ class UmiDataset(BaseDataset):
             action_pose_mat = convert_pose_mat_rep(
                 action_mat, 
                 base_pose_mat=pose_mat[-1],
-                pose_rep=self.obs_pose_repr,
+                pose_rep=self.action_pose_repr,
                 backward=False)
         
             # convert pose to pos + rot6d representation
